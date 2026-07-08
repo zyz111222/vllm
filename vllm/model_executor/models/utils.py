@@ -487,22 +487,34 @@ def _merge_multimodal_embeddings(
     mm_embeds_flat = _flatten_embeddings(multimodal_embeddings)
     input_dtype = inputs_embeds.dtype
 
-    try:
-        # If is_multimodal is on CPU this avoids a D2H sync
-        inputs_embeds[is_multimodal] = mm_embeds_flat.to(dtype=input_dtype)
-    except RuntimeError as e:
-        num_actual_tokens = len(mm_embeds_flat)
-        num_expected_tokens = is_multimodal.sum().item()
+    mm_indices_cpu = torch.nonzero(
+        is_multimodal.reshape(-1).to(device="cpu", non_blocking=False),
+        as_tuple=True,
+    )[0]
+    num_actual_tokens = len(mm_embeds_flat)
+    num_expected_tokens = mm_indices_cpu.numel()
 
-        if num_actual_tokens != num_expected_tokens:
-            expr = _embedding_count_expression(multimodal_embeddings)
+    if num_actual_tokens != num_expected_tokens:
+        expr = _embedding_count_expression(multimodal_embeddings)
 
-            raise ValueError(
-                f"Attempted to assign {expr} = {num_actual_tokens} "
-                f"multimodal tokens to {num_expected_tokens} placeholders"
-            ) from e
+        raise ValueError(
+            f"Attempted to assign {expr} = {num_actual_tokens} "
+            f"multimodal tokens to {num_expected_tokens} placeholders"
+        )
 
-        raise ValueError("Error during index put operation") from e
+    mm_indices = mm_indices_cpu.to(
+        device=inputs_embeds.device,
+        dtype=torch.long,
+        non_blocking=False,
+    )
+    tail_shape = tuple(inputs_embeds.shape[is_multimodal.ndim :])
+    inputs_embeds_flat = inputs_embeds.reshape(-1, *tail_shape)
+    mm_embeds = mm_embeds_flat.to(
+        device=inputs_embeds.device,
+        dtype=input_dtype,
+        non_blocking=False,
+    ).reshape(num_actual_tokens, *tail_shape)
+    inputs_embeds_flat.index_copy_(0, mm_indices, mm_embeds)
 
     return inputs_embeds
 
