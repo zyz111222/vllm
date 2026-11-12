@@ -54,10 +54,39 @@ def is_hisparse_decode_batch(attn_metadata: Any | None) -> bool:
 def _get_max_swap_rows(vllm_config: VllmConfig) -> int:
     max_query_len = max_decode_query_len(vllm_config)
     scheduler_config = vllm_config.scheduler_config
-    return min(
+    per_call_cap = min(
         scheduler_config.max_num_batched_tokens,
         scheduler_config.max_num_seqs * max_query_len,
     )
+
+    # V4.1 can reuse one compressed KV source from several independently
+    # resolved index groups. Count only the groups owned by the busiest source.
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    index_sources = getattr(hf_text_config, "index_source_layer_ids", None) or ()
+    kv_sources = getattr(hf_text_config, "kv_source_layer_ids", None) or ()
+    try:
+        index_sources = tuple(sorted({int(layer) for layer in index_sources}))
+    except (TypeError, ValueError):
+        return per_call_cap
+    if not index_sources:
+        return per_call_cap
+    try:
+        kv_sources = tuple(sorted({int(layer) for layer in kv_sources}))
+    except (TypeError, ValueError):
+        return per_call_cap * len(index_sources)
+    if not kv_sources:
+        return per_call_cap * len(index_sources)
+
+    groups_per_kv_source = {layer: 0 for layer in kv_sources}
+    for index_source in index_sources:
+        owners = [layer for layer in kv_sources if layer <= index_source]
+        if not owners:
+            # An incomplete topology is safest when every known index group is
+            # assumed to share one source.
+            return per_call_cap * len(index_sources)
+        groups_per_kv_source[owners[-1]] += 1
+    return per_call_cap * max(groups_per_kv_source.values(), default=1)
 
 
 @dataclass(frozen=True)
@@ -732,7 +761,10 @@ class HiSparseRuntime:
         index_group: HiSparseIndexGroup | None = None,
         copy_stream: torch.Stream | None = None,
         logical_topk_ready: torch.Event | None = None,
+        storage_block_size: int | None = None,
     ) -> None:
+        self.storage_block_size = storage_block_size
+        self.logical_block_size: int | None = None
         self.backend = get_hisparse_backend()
         self.backend.check_available()
         self.cache_ops: Any = None
@@ -791,8 +823,12 @@ class HiSparseRuntime:
         num_blocks: int,
         block_size: int,
         block_table: torch.Tensor,
+        storage_block_size: int | None = None,
     ) -> None:
         """Bind this runtime's strided view into the shared GPU HMA slab."""
+        if storage_block_size is not None:
+            self.storage_block_size = storage_block_size
+        self.logical_block_size = block_size
         self.hot = PagedCacheView.bind(
             raw_tensor,
             dtype=self.kv_dtype,
@@ -800,7 +836,7 @@ class HiSparseRuntime:
             byte_offset=byte_offset,
             block_stride=block_stride,
             num_blocks=num_blocks,
-            block_size=block_size,
+            block_size=self.storage_block_size or block_size,
         )
         self.hot_backing = raw_tensor
         self.hot_block_table = block_table
@@ -1260,7 +1296,11 @@ class HiSparseCacheHandle:
         block_size: int,
         block_table: torch.Tensor,
         slot_mapping: torch.Tensor,
+        storage_block_size: int | None = None,
     ) -> None:
+        if storage_block_size is not None:
+            self.runtime.storage_block_size = storage_block_size
+        self.runtime.logical_block_size = block_size
         self.view = PagedCacheView.bind(
             raw_tensor,
             dtype=self.runtime.kv_dtype,
@@ -1268,7 +1308,7 @@ class HiSparseCacheHandle:
             byte_offset=byte_offset,
             block_stride=block_stride,
             num_blocks=num_blocks,
-            block_size=block_size,
+            block_size=self.runtime.storage_block_size or block_size,
         )
         self.block_table = block_table
         self.slot_mapping = slot_mapping
@@ -1324,6 +1364,7 @@ def create_hisparse_cache_handle(
     kv_dtype: torch.dtype,
     index_group: HiSparseMLAIndexGroup | None = None,
     device: torch.device | str | None = None,
+    storage_block_size: int | None = None,
 ) -> HiSparseCacheHandle | None:
     config = ResolvedHiSparseConfig.from_vllm_config(vllm_config, model_top_k)
     if config is None:
@@ -1347,6 +1388,7 @@ def create_hisparse_cache_handle(
         max_swap_rows=max_swap_rows,
         row_width=row_width,
         kv_dtype=kv_dtype,
+        storage_block_size=storage_block_size,
         device=device,
         index_group=hisparse_group,
         copy_stream=index_group.side_stream if index_group is not None else None,

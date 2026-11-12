@@ -189,6 +189,28 @@ def _create_hisparse_host_events(
     return events
 
 
+def compressed_row_mirror_spans(
+    source_starts: np.ndarray,
+    destination_starts: np.ndarray,
+    counts: np.ndarray,
+    *,
+    logical_block_size: int,
+    storage_block_size: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Map token spans to completed compressed rows, excluding partial groups."""
+    if logical_block_size % storage_block_size:
+        raise ValueError("HiSparse physical rows must divide the logical block.")
+    ratio = logical_block_size // storage_block_size
+    if np.any(source_starts % ratio != destination_starts % ratio):
+        raise ValueError("HiSparse mirror spans have mismatched compression offsets.")
+    physical_counts = (
+        destination_starts + counts
+    ) // ratio - destination_starts // ratio
+    valid = physical_counts > 0
+    blocks, offsets = np.divmod(source_starts[valid] // ratio, storage_block_size)
+    return (blocks, offsets, destination_starts[valid] // ratio, physical_counts[valid])
+
+
 class HiSparseConnectorWorker:
     """Own HiSparse host/hot state and execute its worker-side transfers."""
 
@@ -272,7 +294,9 @@ class HiSparseConnectorWorker:
             raise RuntimeError("HiSparse connector worker is already initialized.")
         resident = cache_handles[0].view
         assert resident is not None
-        self.kernel_block_size = resident.block_size
+        self.kernel_block_size = (
+            cache_handles[0].runtime.logical_block_size or resident.block_size
+        )
         self.host_num_blocks = host_num_blocks
         self.pinned_host_pools = pinned_host_pools
         self.shared_host_region = shared_host_region
@@ -388,11 +412,14 @@ class HiSparseConnectorWorker:
         self.host_caches = host_caches
         self.resident_caches = tuple(resident_caches)
 
-        for resident_cache, host_cache in zip(resident_caches, host_caches):
+        for cache, resident_cache, host_cache in zip(
+            self.cache_handles, resident_caches, host_caches, strict=True
+        ):
             row_bytes = resident_cache.shape[-1] * resident_cache.element_size()
             if (
                 resident_cache.ndim != 3
-                or resident_cache.shape[1] != self.kernel_block_size
+                or resident_cache.shape[1]
+                != (cache.runtime.storage_block_size or self.kernel_block_size)
                 or resident_cache.stride(1) * resident_cache.element_size() != row_bytes
             ):
                 raise RuntimeError("HiSparse DMA requires contiguous resident rows.")
@@ -549,12 +576,12 @@ class HiSparseConnectorWorker:
         device = self.cache_handles[0].runtime.device
         staging = torch.tensor(block_ids, dtype=torch.int32, pin_memory=True)
         blocks = staging.to(device, dtype=torch.int32, non_blocking=True)
-        offsets = torch.arange(self.kernel_block_size, dtype=torch.int32, device=device)
-        slots = (blocks[:, None] * self.kernel_block_size + offsets[None, :]).flatten()
-        sorted_slots = torch.sort(slots).values
         state_indices = request_state_indices.to(device=device, dtype=torch.long)
         for runtime in self.leader_runtimes:
-            runtime.invalidate_sorted_slots(sorted_slots, state_indices)
+            page_rows = runtime.storage_block_size or self.kernel_block_size
+            offsets = torch.arange(page_rows, dtype=torch.int32, device=device)
+            slots = (blocks[:, None] * page_rows + offsets[None, :]).flatten()
+            runtime.invalidate_sorted_slots(torch.sort(slots).values, state_indices)
 
     def reset_hot_state(self) -> None:
         for runtime in self.leader_runtimes:
@@ -661,51 +688,51 @@ class HiSparseConnectorWorker:
             or not self.is_host_writer
         ):
             return
-        mirrors = self._row_mirrors
-        num_layers = len(layer_indices)
-        descriptor_count = len(mirrors) * num_layers
-        descriptors = self._acquire_dma_descriptors(descriptor_count)
-        destination_starts = self._row_mirror_destination_starts
-        row_counts = self._row_mirror_counts
-        for descriptor_offset, layer_index in enumerate(layer_indices):
+        spans = []
+        for layer_index in layer_indices:
             cache = self.cache_handles[layer_index]
             source_index = cache.runtime.resident_source_index
-            if source_index >= self._row_mirror_source_starts.shape[1]:
+            if not 0 <= source_index < self._row_mirror_source_starts.shape[1]:
                 raise RuntimeError("HiSparse row DMA source index is out of range.")
-            source_rows = self._row_mirror_source_starts[:, source_index]
+            page_rows = cache.runtime.storage_block_size or self.kernel_block_size
             source = self.resident_caches[layer_index]
             destination = self.host_caches[layer_index]
-            row_bytes = source.shape[-1] * source.element_size()
+            blocks, offsets, dst_rows, counts = compressed_row_mirror_spans(
+                self._row_mirror_source_starts[:, source_index],
+                self._row_mirror_destination_starts,
+                self._row_mirror_counts,
+                logical_block_size=self.kernel_block_size,
+                storage_block_size=page_rows,
+            )
             if (
-                source.stride(1) * source.element_size() != row_bytes
-                or destination.shape[1] * destination.element_size() != row_bytes
+                np.any(blocks < 0)
+                or np.any(blocks >= source.shape[0])
+                or np.any(offsets + counts > page_rows)
+                or np.any(dst_rows < 0)
+                or np.any(dst_rows + counts > destination.shape[0])
             ):
-                raise RuntimeError("HiSparse row DMA requires contiguous rows.")
-            source_blocks, source_row_offsets = np.divmod(
-                source_rows, self.kernel_block_size
+                raise RuntimeError("HiSparse compressed row DMA is out of range.")
+            row_bytes = source.shape[-1] * source.element_size()
+            spans.append(
+                (
+                    source.data_ptr()
+                    + blocks * source.stride(0) * source.element_size()
+                    + offsets * row_bytes,
+                    destination.data_ptr() + dst_rows * row_bytes,
+                    counts * row_bytes,
+                )
             )
-            source_out_of_range = (
-                np.any(source_blocks < 0)
-                or np.any(source_blocks >= source.shape[0])
-                or np.any(source_row_offsets + row_counts > self.kernel_block_size)
-            )
-            if source_out_of_range:
-                raise RuntimeError("HiSparse row DMA source is out of range.")
-            if np.any(destination_starts < 0) or np.any(
-                destination_starts + row_counts > destination.shape[0]
-            ):
-                raise RuntimeError("HiSparse row DMA index is out of range.")
-            descriptor_slice = slice(descriptor_offset, descriptor_count, num_layers)
-            descriptors.src_np[descriptor_slice] = (
-                source.data_ptr()
-                + source_blocks * source.stride(0) * source.element_size()
-                + source_row_offsets * row_bytes
-            )
-            descriptors.dst_np[descriptor_slice] = (
-                destination.data_ptr() + destination_starts * row_bytes
-            )
-            descriptors.sizes_np[descriptor_slice] = row_counts * row_bytes
-
+        descriptor_count = sum(len(span[0]) for span in spans)
+        if not descriptor_count:
+            return
+        descriptors = self._acquire_dma_descriptors(descriptor_count)
+        cursor = 0
+        for src, dst, sizes in spans:
+            end = cursor + len(src)
+            descriptors.src_np[cursor:end] = src
+            descriptors.dst_np[cursor:end] = dst
+            descriptors.sizes_np[cursor:end] = sizes
+            cursor = end
         self._submit_dma_descriptors(
             descriptors, descriptor_count, ready_event=ready_event
         )
@@ -769,8 +796,9 @@ class HiSparseConnectorWorker:
             source_index = cache.runtime.resident_source_index
             source = self.host_caches[layer_index]
             destination = self.resident_caches[layer_index]
+            page_rows = cache.runtime.storage_block_size or self.kernel_block_size
             for transfer in transfers:
-                host_start = transfer.host_block_id * self.kernel_block_size
+                host_start = transfer.host_block_id * page_rows
                 resident_block = transfer.resident_block_ids[source_index]
                 # Each import pays one H2D page copy and enqueue per layer/rank
                 # instead of tail prefill on D. Restore the prompt rows before
@@ -780,7 +808,7 @@ class HiSparseConnectorWorker:
                 # so the sync checker cannot recognize it via is_pinned().
                 with gpu_sync_allowed():
                     destination[resident_block].copy_(
-                        source[host_start : host_start + self.kernel_block_size],
+                        source[host_start : host_start + page_rows],
                         non_blocking=True,
                     )
         self._record_transfer_completion(
@@ -799,8 +827,8 @@ class HiSparseConnectorWorker:
         num_layers = len(self.cache_handles)
         descriptor_count = len(transfers) * num_layers
         descriptors = self._acquire_dma_descriptors(descriptor_count)
-        destination_rows = np.fromiter(
-            (transfer.host_block_id * self.kernel_block_size for transfer in transfers),
+        host_blocks = np.fromiter(
+            (transfer.host_block_id for transfer in transfers),
             dtype=np.int64,
             count=len(transfers),
         )
@@ -812,6 +840,8 @@ class HiSparseConnectorWorker:
                 "HiSparse spill DMA source mappings must be rectangular."
             )
         for layer_index, cache in enumerate(self.cache_handles):
+            page_rows = cache.runtime.storage_block_size or self.kernel_block_size
+            destination_rows = host_blocks * page_rows
             source_index = cache.runtime.resident_source_index
             if source_index >= source_blocks_by_transfer.shape[1]:
                 raise RuntimeError("HiSparse spill DMA source index is out of range.")
@@ -821,7 +851,7 @@ class HiSparseConnectorWorker:
             if np.any(source_blocks < 0) or np.any(source_blocks >= source.shape[0]):
                 raise RuntimeError("HiSparse spill DMA source is out of range.")
             if np.any(destination_rows < 0) or np.any(
-                destination_rows + self.kernel_block_size > destination.shape[0]
+                destination_rows + page_rows > destination.shape[0]
             ):
                 raise RuntimeError("HiSparse spill DMA destination is out of range.")
             row_bytes = source.shape[-1] * source.element_size()
@@ -833,7 +863,7 @@ class HiSparseConnectorWorker:
             descriptors.dst_np[descriptor_slice] = (
                 destination.data_ptr() + destination_rows * row_bytes
             )
-            descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
+            descriptors.sizes_np[descriptor_slice] = page_rows * row_bytes
         self._submit_dma_descriptors(
             descriptors,
             descriptor_count,
