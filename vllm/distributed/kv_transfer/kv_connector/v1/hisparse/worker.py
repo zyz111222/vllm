@@ -276,6 +276,7 @@ class HiSparseConnectorWorker:
         if self.is_host_writer:
             max_mirror_rows = (
                 self.vllm_config.scheduler_config.max_num_batched_tokens
+                * self.vllm_config.parallel_config.prefill_context_parallel_size
                 + max_num_reqs * (self.vllm_config.num_lookahead_tokens + 1)
             )
             self._slot_mapping_staging = _SlotMappingStaging(
@@ -453,6 +454,9 @@ class HiSparseConnectorWorker:
             handle.num_actual_tokens = 0
             handle.num_decode_tokens = 0
             handle.req_id_per_token = None
+            handle.num_write_tokens = 0
+            handle.write_req_id_per_token = None
+            handle.write_has_prefill = False
 
     def prepare_forward(self, attn_metadata: Mapping[str, Any] | None) -> None:
         if attn_metadata is None:
@@ -856,7 +860,7 @@ class HiSparseConnectorWorker:
         active = [
             (index, handle)
             for index, handle in enumerate(self.cache_handles)
-            if handle.num_actual_tokens != 0
+            if handle.num_write_tokens != 0
         ]
         if not active:
             return
@@ -864,9 +868,8 @@ class HiSparseConnectorWorker:
         def mirror_key(handle: HiSparseCacheHandle) -> tuple:
             slots = handle.mirror_slot_mapping
             return (
-                handle.num_actual_tokens,
-                handle.num_decode_tokens,
-                handle.decode_batch,
+                handle.num_write_tokens,
+                handle.write_has_prefill,
                 handle.host_mirror_required,
                 handle.runtime.eager_host_mirror,
                 None if slots is None else slots.data_ptr(),
@@ -883,7 +886,7 @@ class HiSparseConnectorWorker:
         dst_slots = cache.mirror_slot_mapping
         if dst_slots is None:
             raise RuntimeError("HiSparse host mirror has no source slot mapping.")
-        num_rows = min(cache.num_actual_tokens, dst_slots.numel())
+        num_rows = min(cache.num_write_tokens, dst_slots.numel())
         if num_rows == 0:
             return
         if self.is_host_writer:
@@ -905,11 +908,11 @@ class HiSparseConnectorWorker:
             if pending_layers:
                 self._enqueue_row_dma(pending_layers, ready_event=ready_event)
                 self._submitted_mirror_layers.update(pending_layers)
-        assert cache.req_id_per_token is not None
+        assert cache.write_req_id_per_token is not None
         self._invalidate_written_slots(
             [handle.runtime for _, handle in active if handle.runtime.is_group_leader],
             dst_slots[:num_rows],
-            cache.req_id_per_token[:num_rows],
+            cache.write_req_id_per_token[:num_rows],
         )
 
     def _finish_mirror_phase(self, ready_event: torch.Event | None = None) -> None:

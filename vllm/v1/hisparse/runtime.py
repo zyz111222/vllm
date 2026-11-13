@@ -1136,6 +1136,10 @@ class HiSparseCacheHandle:
         self.all_context_pages_resident = True
         self.num_actual_tokens = 0
         self.num_decode_tokens = 0
+        # Query rows and KV write rows differ under context parallelism.
+        self.num_write_tokens = 0
+        self.write_req_id_per_token: torch.Tensor | None = None
+        self.write_has_prefill = False
         self.req_id_per_token: torch.Tensor | None = None
         self.host_mirror_required = False
         self.mirror_slot_mapping: torch.Tensor | None = None
@@ -1164,21 +1168,36 @@ class HiSparseCacheHandle:
             attn_metadata.req_id_per_token if attn_metadata is not None else None
         )
         self.decode_batch = is_hisparse_decode_batch(attn_metadata)
+        self.num_write_tokens = getattr(
+            attn_metadata, "hisparse_num_write_tokens", self.num_actual_tokens
+        )
+        self.write_req_id_per_token = getattr(
+            attn_metadata, "hisparse_write_req_id_per_token", self.req_id_per_token
+        )
+        self.write_has_prefill = getattr(
+            attn_metadata, "hisparse_write_has_prefill", not self.decode_batch
+        )
+        query_states = getattr(attn_metadata, "hisparse_request_state_indices", None)
+        if query_states is not None:
+            self.runtime.request_state_indices = query_states
         # Verification can prefetch old host rows without publishing tentative
         # writes. Resident writes and host mirroring keep their existing policy.
         self.prefetch_decode_group = self.decode_batch or (
             is_hisparse_group_prefetch_batch(attn_metadata, self.runtime.max_swap_rows)
         )
         self.host_mirror_required = attn_metadata is not None and (
-            not self.decode_batch or self.runtime.eager_host_mirror
+            self.write_has_prefill or self.runtime.eager_host_mirror
         )
 
     def write_target(
         self, num_input_rows: int, num_slot_rows: int
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
         assert self.view is not None and self.slot_mapping is not None
-        num_rows = min(num_input_rows, num_slot_rows, self.num_actual_tokens)
-        if self.decode_batch:
+        num_rows = min(num_input_rows, num_slot_rows, self.num_write_tokens)
+        if self.decode_batch and not self.write_has_prefill:
+            # Gathered decode includes rank padding masked by negative slots.
+            if self.num_write_tokens != self.num_actual_tokens:
+                return self.view.cache, self.slot_mapping[:num_rows], num_rows
             num_rows = min(num_rows, self.runtime.max_num_reqs)
         return self.view.cache, self.slot_mapping[:num_rows], num_rows
 
@@ -1187,7 +1206,7 @@ class HiSparseCacheHandle:
             return
         if (
             self.submit_layer_mirror is not None
-            and not self.decode_batch
+            and self.write_has_prefill
             and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
         ):
             self.submit_layer_mirror()

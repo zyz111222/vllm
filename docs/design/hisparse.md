@@ -299,3 +299,19 @@ allocator, copy implementation, hot layout, and replacement policy should stay
 platform-specific. NVIDIA uses the current accelerator LRU and fused host/hot
 kernel. Other accelerators can implement `HiSparseBackend` and return its class
 path from their platform override without changing the shared control flow.
+
+## Context-parallel query and write layouts
+
+A context-parallel attention backend can have fewer local query rows than
+gathered KV write rows. Its attention metadata can supply
+`hisparse_num_write_tokens`, `hisparse_write_req_id_per_token`, and
+`hisparse_write_has_prefill` for Resident writes and Host mirroring, plus
+`hisparse_request_state_indices` for local query resolution. Without these
+fields, HiSparse retains its existing non-CP behavior.
+
+Write slots and request IDs must follow the same gathered row order, including
+padding marked with negative slots. A rank with no local prefill queries must
+still mirror globally gathered prefill writes. Canonical scheduler request
+states remain separate from duplicated local query states. This interface does
+not by itself enable PCP in an attention backend; the backend must provide the
+gathered KV data, slot mappings, and persistent graph buffers.
